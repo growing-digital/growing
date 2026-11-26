@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { api } from '../../services/api.ts';
+import * as XLSX from 'xlsx';
 import type {
   AttendanceRecord,
   User,
@@ -234,7 +235,7 @@ export const AttendanceView: React.FC = () => {
     } catch (err: any) {
       alert(
         err?.message ||
-          'Failed to record attendance'
+        'Failed to record attendance'
       );
     }
   };
@@ -286,8 +287,7 @@ export const AttendanceView: React.FC = () => {
 
     link.setAttribute(
       'download',
-      `Office_Attendance_Register_${
-        filterDate || 'all'
+      `Office_Attendance_Register_${filterDate || 'all'
       }.csv`
     );
 
@@ -298,6 +298,48 @@ export const AttendanceView: React.FC = () => {
     document.body.removeChild(link);
 
     URL.revokeObjectURL(url);
+  };
+  // ====================================================
+  // EXPORT EXCEL
+  // ====================================================
+
+  const exportExcel = () => {
+    const excelData = attendance.map((a) => ({
+      'Employee Name': a.employeeName,
+      Department: a.department,
+      Date: a.date,
+      'Check In': a.checkIn || '',
+      'Check Out': a.checkOut || '',
+      'Hours Worked': a.hoursWorked || '',
+      Status: a.status,
+      Notes: a.note || '',
+    }));
+
+    const worksheet = XLSX.utils.json_to_sheet(excelData);
+
+    worksheet['!cols'] = [
+      { wch: 24 },
+      { wch: 22 },
+      { wch: 15 },
+      { wch: 15 },
+      { wch: 15 },
+      { wch: 15 },
+      { wch: 15 },
+      { wch: 35 },
+    ];
+
+    const workbook = XLSX.utils.book_new();
+
+    XLSX.utils.book_append_sheet(
+      workbook,
+      worksheet,
+      'Attendance'
+    );
+
+    XLSX.writeFile(
+      workbook,
+      `Office_Attendance_Register_${filterDate || 'All_Records'}.xlsx`
+    );
   };
 
   // ==================================================
@@ -386,8 +428,19 @@ export const AttendanceView: React.FC = () => {
               Export CSV
             </span>
           </button>
+          <button
+            type="button"
+            onClick={exportExcel}
+            className="px-3 py-2 text-xs font-medium text-white bg-emerald-600 border border-emerald-600 rounded-lg hover:bg-emerald-700 transition-colors flex items-center gap-1.5"
+          >
+            <Download className="w-3.5 h-3.5" />
+            <span className="hidden sm:inline">
+              Export Excel
+            </span>
+          </button>
 
           {/* MANUAL ENTRY */}
+
 
           <button
             type="button"
@@ -566,11 +619,10 @@ export const AttendanceView: React.FC = () => {
               onClick={() =>
                 setFilterDate(currentDate)
               }
-              className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors ${
-                filterDate === currentDate
+              className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors ${filterDate === currentDate
                   ? 'bg-indigo-100 text-indigo-700 font-semibold'
                   : 'text-slate-600 hover:bg-slate-100'
-              }`}
+                }`}
             >
               Today ({formatShortDate(currentDate)})
             </button>
@@ -582,11 +634,10 @@ export const AttendanceView: React.FC = () => {
               onClick={() =>
                 setFilterDate(getYesterdayDateKey())
               }
-              className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors ${
-                filterDate === getYesterdayDateKey()
+              className={`px-2 py-0.5 rounded text-[11px] font-mono transition-colors ${filterDate === getYesterdayDateKey()
                   ? 'bg-indigo-100 text-indigo-700 font-semibold'
                   : 'text-slate-600 hover:bg-slate-100'
-              }`}
+                }`}
             >
               Yesterday (
               {formatShortDate(
@@ -600,11 +651,10 @@ export const AttendanceView: React.FC = () => {
             <button
               type="button"
               onClick={() => setFilterDate('')}
-              className={`px-2 py-0.5 rounded text-[11px] transition-colors ${
-                filterDate === ''
+              className={`px-2 py-0.5 rounded text-[11px] transition-colors ${filterDate === ''
                   ? 'bg-indigo-100 text-indigo-700 font-semibold'
                   : 'text-slate-600 hover:bg-slate-100'
-              }`}
+                }`}
             >
               All Records
             </button>
