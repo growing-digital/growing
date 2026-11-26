@@ -6,44 +6,19 @@ import { isMongoConnected } from '../db/mongodb.ts';
 import type { AuthenticatedRequest } from '../middleware/auth.ts';
 
 // ============================================================
-// OFFICE HOURS
-// ============================================================
-
-const OFFICE_START_MINUTES = 10 * 60 + 30; // 10:30 AM
-const OFFICE_END_MINUTES = 17 * 60; // 5:00 PM
-
-// ============================================================
-// APPLICATION TIMEZONE
+// ATTENDANCE POLICY
 // ============================================================
 
 const APPLICATION_TIME_ZONE = 'Asia/Kolkata';
+const PRESENT_UNTIL_MINUTES = 10 * 60; // 10:00 AM inclusive
+const OFF_DAY_FROM_MINUTES = 10 * 60 + 30; // 10:30 AM inclusive
 
-// ============================================================
-// CURRENT APPLICATION DATE
-// ============================================================
-//
-// Uses India timezone so the backend and attendance dates
-// stay consistent with the office location.
-//
-// Returns:
-// YYYY-MM-DD
-//
-// Example:
-// 2026-10-02
-// ============================================================
-
-function getServerDateTime(): {
-  date: string;
-  time: string;
-} {
-  /**
-   * IMPORTANT:
-   * This is the attendance authority.
-   * It uses the backend/server clock and explicitly formats it
-   * in India Standard Time. The employee's device clock is never used.
-   */
+/**
+ * Generate attendance date and time from one backend clock instant.
+ * The employee's browser/device date and time are never used.
+ */
+function getServerDateTime(): { date: string; time: string } {
   const now = new Date();
-
   const parts = new Intl.DateTimeFormat('en-US', {
     timeZone: APPLICATION_TIME_ZONE,
     year: 'numeric',
@@ -55,9 +30,7 @@ function getServerDateTime(): {
   }).formatToParts(now);
 
   const getPart = (type: string): string =>
-    parts.find(
-      (part) => part.type === type
-    )?.value || '';
+    parts.find((part) => part.type === type)?.value || '';
 
   return {
     date: `${getPart('year')}-${getPart('month')}-${getPart('day')}`,
@@ -69,1045 +42,371 @@ function getServerDate(): string {
   return getServerDateTime().date;
 }
 
-// ============================================================
-// VALIDATE DATE
-// ============================================================
-
-function isValidDateKey(
-  value: string
-): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(
-    value
+function isValidDateKey(value: string): boolean {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return false;
+  const [year, month, day] = value.split('-').map(Number);
+  const date = new Date(Date.UTC(year, month - 1, day));
+  return (
+    date.getUTCFullYear() === year &&
+    date.getUTCMonth() === month - 1 &&
+    date.getUTCDate() === day
   );
 }
 
-// ============================================================
-// MONGOOSE ATTENDANCE → API RECORD
-// ============================================================
-
-function mapAttendanceRecord(
-  record: any
-) {
+function mapAttendanceRecord(record: any) {
   return {
     id: record._id.toString(),
-    employeeId:
-      record.employeeId.toString(),
-    employeeName:
-      record.employeeName,
-    employeeEmail:
-      record.employeeEmail,
-    department:
-      record.department,
-    date:
-      record.date,
-    checkIn:
-      record.checkIn,
-    checkOut:
-      record.checkOut,
-    status:
-      record.status,
-    note:
-      record.note,
-    hoursWorked:
-      record.hoursWorked,
+    employeeId: record.employeeId.toString(),
+    employeeName: record.employeeName,
+    employeeEmail: record.employeeEmail,
+    department: record.department,
+    date: record.date,
+    checkIn: record.checkIn,
+    checkOut: record.checkOut,
+    status: record.status,
+    note: record.note,
+    hoursWorked: record.hoursWorked,
   };
 }
 
-// ============================================================
-// TIME → MINUTES
-// ============================================================
-//
-// Supports:
-// 10:00 AM
-// 10:30 AM
-// 05:00 PM
-// 12:00 PM
-// 12:00 AM
-//
-// Returns total minutes after midnight.
-//
-// Invalid time → null
-// ============================================================
+/** Convert a 12-hour AM/PM time string to minutes after midnight. */
+function parseTimeToMinutes(value: string): number | null {
+  const match = value.trim().toUpperCase().match(/^(\d{1,2}):(\d{2})\s*(AM|PM)$/);
+  if (!match) return null;
 
-function parseTimeToMinutes(
-  value: string
-): number | null {
-  try {
-    const normalized =
-      value
-        .trim()
-        .toUpperCase();
+  let hour = Number(match[1]);
+  const minute = Number(match[2]);
+  const period = match[3];
 
-    const match =
-      normalized.match(
-        /^(\d{1,2}):(\d{2})\s*(AM|PM)$/
-      );
-
-    if (!match) {
-      return null;
-    }
-
-    let hour =
-      Number(match[1]);
-
-    const minute =
-      Number(match[2]);
-
-    const period =
-      match[3];
-
-    if (
-      Number.isNaN(hour) ||
-      Number.isNaN(minute) ||
-      hour < 1 ||
-      hour > 12 ||
-      minute < 0 ||
-      minute > 59
-    ) {
-      return null;
-    }
-
-    if (
-      period === 'PM' &&
-      hour !== 12
-    ) {
-      hour += 12;
-    }
-
-    if (
-      period === 'AM' &&
-      hour === 12
-    ) {
-      hour = 0;
-    }
-
-    return (
-      hour * 60 +
-      minute
-    );
-  } catch {
+  if (
+    !Number.isInteger(hour) ||
+    !Number.isInteger(minute) ||
+    hour < 1 ||
+    hour > 12 ||
+    minute < 0 ||
+    minute > 59
+  ) {
     return null;
   }
+
+  if (period === 'PM' && hour !== 12) hour += 12;
+  if (period === 'AM' && hour === 12) hour = 0;
+
+  return hour * 60 + minute;
 }
 
-// ============================================================
-// CALCULATE PRESENT / LATE
-// ============================================================
-//
-// IMPORTANT:
-//
-// 10:29 AM → Present
-// 10:30 AM → Present
-// 10:31 AM → Late
-//
-// Everything after 10:30 AM is Late.
-//
-// PM check-ins are automatically after the threshold
-// and therefore Late.
-// ============================================================
-
+/**
+ * Attendance classification (server-generated IST time):
+ * Before or exactly 10:00 AM -> Present
+ * 10:01 AM through 10:29 AM -> Late
+ * Exactly 10:30 AM or later -> Off Day
+ */
 function calculateAttendanceStatus(
   checkInTime: string
-): 'Present' | 'Late' {
-  const checkInMinutes =
-    parseTimeToMinutes(
-      checkInTime
-    );
+): 'Present' | 'Late' | 'Off Day' {
+  const minutes = parseTimeToMinutes(checkInTime);
 
-  if (
-    checkInMinutes === null
-  ) {
-    return 'Present';
-  }
-
-  if (
-    checkInMinutes >
-    OFFICE_START_MINUTES
-  ) {
-    return 'Late';
-  }
-
-  return 'Present';
+  // Server-generated time should always parse. Fail closed if it does not.
+  if (minutes === null) return 'Off Day';
+  if (minutes <= PRESENT_UNTIL_MINUTES) return 'Present';
+  if (minutes < OFF_DAY_FROM_MINUTES) return 'Late';
+  return 'Off Day';
 }
 
-// ============================================================
-// CALCULATE WORK DURATION
-// ============================================================
-//
-// Example:
-// 10:00 AM -> 05:00 PM
-// = 7h 00m
-//
-// 10:30 AM -> 05:00 PM
-// = 6h 30m
-// ============================================================
+function calculateWorkDuration(checkIn: string, checkOut: string): string {
+  const start = parseTimeToMinutes(checkIn);
+  const end = parseTimeToMinutes(checkOut);
 
-function calculateWorkDuration(
-  checkIn: string,
-  checkOut: string
-): string {
-  try {
-    const startMinutes =
-      parseTimeToMinutes(
-        checkIn
-      );
+  if (start === null || end === null) return '0h 00m';
 
-    const endMinutes =
-      parseTimeToMinutes(
-        checkOut
-      );
+  let difference = end - start;
+  if (difference < 0) difference += 24 * 60;
+  if (difference <= 0) return '0h 00m';
 
-    if (
-      startMinutes === null ||
-      endMinutes === null
-    ) {
-      return '0h 00m';
-    }
-
-    let diff =
-      endMinutes -
-      startMinutes;
-
-    // Support overnight shifts.
-    if (diff < 0) {
-      diff += 24 * 60;
-    }
-
-    if (diff <= 0) {
-      return '0h 00m';
-    }
-
-    const hours =
-      Math.floor(diff / 60);
-
-    const minutes =
-      diff % 60;
-
-    return `${hours}h ${String(
-      minutes
-    ).padStart(2, '0')}m`;
-  } catch {
-    return '0h 00m';
-  }
+  const hours = Math.floor(difference / 60);
+  const minutes = difference % 60;
+  return `${hours}h ${String(minutes).padStart(2, '0')}m`;
 }
 
 // ============================================================
 // GET TODAY'S ATTENDANCE
 // ============================================================
-//
-// Admin:
-//   returns all employees for the selected date.
-//
-// Employee:
-//   returns only their own record for the selected date.
-//
-// Frontend normally sends:
-//   ?date=2026-10-02
-//
-// No date:
-//   backend uses current India date.
-// ============================================================
 
-export async function getTodayAttendance(
-  req: AuthenticatedRequest,
-  res: Response
-) {
-  const requestedDate =
-    typeof req.query.date ===
-    'string'
-      ? req.query.date.trim()
-      : '';
+export async function getTodayAttendance(req: AuthenticatedRequest, res: Response) {
+  const requestedDate = typeof req.query.date === 'string' ? req.query.date.trim() : '';
+  const isAdmin = req.user?.role === 'admin';
 
-  const isAdmin =
-    req.user?.role === 'admin';
-
-  /**
-   * SECURITY:
-   * Admins may request a selected historical date.
-   * Employees can only request the backend's actual current date.
-   */
-  const today =
-    isAdmin && requestedDate
-      ? requestedDate
-      : getServerDate();
+  // Admins may view a selected historical day. Employees are locked to IST today.
+  const today = isAdmin && requestedDate ? requestedDate : getServerDate();
 
   if (!isValidDateKey(today)) {
-    return res.status(400).json({
-      error:
-        'Invalid attendance date. Expected YYYY-MM-DD.',
-    });
+    return res.status(400).json({ error: 'Invalid attendance date. Expected YYYY-MM-DD.' });
   }
 
   try {
     if (isMongoConnected()) {
-      // ------------------------------------------------------
-      // ADMIN
-      // ------------------------------------------------------
-
       if (isAdmin) {
-        const records =
-          await Attendance.find({
-            date: today,
-          }).sort({
-            checkIn: 1,
-            employeeName: 1,
-          });
-
-        return res.json(
-          records.map(
-            mapAttendanceRecord
-          )
-        );
+        const records = await Attendance.find({ date: today }).sort({
+          checkIn: 1,
+          employeeName: 1,
+        });
+        return res.json(records.map(mapAttendanceRecord));
       }
 
-      // ------------------------------------------------------
-      // EMPLOYEE
-      // ------------------------------------------------------
-
-      const employeeId =
-        req.user?.id;
-
+      const employeeId = req.user?.id;
       if (!employeeId) {
-        return res.status(401).json({
-          error:
-            'Authenticated employee ID is missing.',
-        });
+        return res.status(401).json({ error: 'Authenticated employee ID is missing.' });
       }
 
-      const record =
-        await Attendance.findOne({
-          employeeId,
-          date: today,
-        });
-
-      return res.json(
-        record
-          ? mapAttendanceRecord(
-              record
-            )
-          : null
-      );
+      const record = await Attendance.findOne({ employeeId, date: today });
+      return res.json(record ? mapAttendanceRecord(record) : null);
     }
   } catch (err: any) {
-    console.warn(
-      '[Attendance] Mongo getTodayAttendance error:',
-      err?.message || err
-    );
+    console.warn('[Attendance] Mongo getTodayAttendance error:', err?.message || err);
   }
 
-  // --------------------------------------------------------
-  // LOCAL FALLBACK
-  // --------------------------------------------------------
-
   try {
-    if (isAdmin) {
-      return res.json(
-        db.getAttendance({
-          date: today,
-        })
-      );
-    }
-
-    return res.json(
-      db.getTodayRecord(
-        req.user!.id,
-        today
-      ) || null
-    );
+    if (isAdmin) return res.json(db.getAttendance({ date: today }));
+    return res.json(db.getTodayRecord(req.user!.id, today) || null);
   } catch (err: any) {
-    console.error(
-      '[Attendance] Local getTodayAttendance error:',
-      err?.message || err
-    );
-
-    return res.status(500).json({
-      error:
-        'Failed to load today attendance.',
-    });
+    console.error('[Attendance] Local getTodayAttendance error:', err?.message || err);
+    return res.status(500).json({ error: 'Failed to load today attendance.' });
   }
 }
 
 // ============================================================
 // GET ATTENDANCE HISTORY
 // ============================================================
-//
-// Employee:
-//   only their own records.
-//
-// Admin:
-//   can filter by employee/date/status/search.
-// ============================================================
 
-export async function getAttendance(
-  req: AuthenticatedRequest,
-  res: Response
-) {
-  const {
-    date,
-    employeeId,
-    status,
-    search,
-  } =
-    req.query as Record<
-      string,
-      string
-    >;
+export async function getAttendance(req: AuthenticatedRequest, res: Response) {
+  const { date, employeeId, status, search } = req.query as Record<string, string>;
+  const isAdmin = req.user?.role === 'admin';
 
-  const isAdmin =
-    req.user?.role === 'admin';
-
-  if (
-    date &&
-    !isValidDateKey(date)
-  ) {
-    return res.status(400).json({
-      error:
-        'Invalid attendance date. Expected YYYY-MM-DD.',
-    });
+  if (date && !isValidDateKey(date)) {
+    return res.status(400).json({ error: 'Invalid attendance date. Expected YYYY-MM-DD.' });
   }
 
   try {
     if (isMongoConnected()) {
-      const query: Record<
-        string,
-        any
-      > = {};
+      const query: Record<string, any> = {};
 
-      // ------------------------------------------------------
-      // EMPLOYEE SECURITY
-      // Employees can only access their own records.
-      // ------------------------------------------------------
+      // Employees can only read their own attendance records.
+      if (!isAdmin) query.employeeId = req.user?.id;
+      else if (employeeId) query.employeeId = employeeId;
 
-      if (!isAdmin) {
-        query.employeeId =
-          req.user?.id;
-      } else if (employeeId) {
-        query.employeeId =
-          employeeId;
-      }
-
-      if (date) {
-        query.date = date;
-      }
-
-      if (
-        status &&
-        status !== 'all'
-      ) {
-        query.status = status;
-      }
+      if (date) query.date = date;
+      if (status && status !== 'all') query.status = status;
 
       if (search) {
         query.$or = [
-          {
-            employeeName: {
-              $regex: search,
-              $options: 'i',
-            },
-          },
-          {
-            department: {
-              $regex: search,
-              $options: 'i',
-            },
-          },
-          {
-            note: {
-              $regex: search,
-              $options: 'i',
-            },
-          },
+          { employeeName: { $regex: search, $options: 'i' } },
+          { department: { $regex: search, $options: 'i' } },
+          { note: { $regex: search, $options: 'i' } },
         ];
       }
 
-      const records =
-        await Attendance.find(
-          query
-        ).sort({
-          date: -1,
-          checkIn: -1,
-        });
-
-      return res.json(
-        records.map(
-          mapAttendanceRecord
-        )
-      );
+      const records = await Attendance.find(query).sort({ date: -1, checkIn: -1 });
+      return res.json(records.map(mapAttendanceRecord));
     }
   } catch (err: any) {
-    console.warn(
-      '[Attendance] Mongo query error:',
-      err?.message || err
-    );
+    console.warn('[Attendance] Mongo query error:', err?.message || err);
   }
 
-  // --------------------------------------------------------
-  // LOCAL FALLBACK
-  // --------------------------------------------------------
-
   try {
-    if (isAdmin) {
-      return res.json(
-        db.getAttendance({
-          date,
-          employeeId,
-          status,
-          search,
-        })
-      );
-    }
-
-    return res.json(
-      db.getAttendance({
-        employeeId:
-          req.user!.id,
-        date,
-        status,
-        search,
-      })
-    );
+    if (isAdmin) return res.json(db.getAttendance({ date, employeeId, status, search }));
+    return res.json(db.getAttendance({ employeeId: req.user!.id, date, status, search }));
   } catch (err: any) {
-    console.error(
-      '[Attendance] Local getAttendance error:',
-      err?.message || err
-    );
-
-    return res.status(500).json({
-      error:
-        'Failed to load attendance records.',
-    });
+    console.error('[Attendance] Local getAttendance error:', err?.message || err);
+    return res.status(500).json({ error: 'Failed to load attendance records.' });
   }
 }
 
 // ============================================================
 // CHECK IN
 // ============================================================
-//
-// Creates exactly one record for:
-//
-// employeeId + date
-//
-// Office rule:
-// 10:30 AM or earlier → Present
-// After 10:30 AM      → Late
-//
-// Example:
-//
-// 10:29 AM → Present
-// 10:30 AM → Present
-// 10:31 AM → Late
-// ============================================================
 
-export async function checkIn(
-  req: AuthenticatedRequest,
-  res: Response
-) {
+export async function checkIn(req: AuthenticatedRequest, res: Response) {
   const user = req.user;
-
   if (!user?.id) {
-    return res.status(401).json({
-      error:
-        'Authenticated employee is missing.',
-    });
+    return res.status(401).json({ error: 'Authenticated employee is missing.' });
   }
 
-  /**
-   * SECURITY:
-   * Ignore any date/time values sent by the browser.
-   * Generate both values from ONE server-side instant so the
-   * attendance date and time can never come from the mobile clock.
-   */
-  const serverDateTime =
-    getServerDateTime();
-
-  const attendanceDate =
-    serverDateTime.date;
-
-  const checkInTime =
-    serverDateTime.time;
-
-  const body =
-    req.body || {};
-
-  const note =
-    typeof body.note === 'string'
-      ? body.note.trim()
-      : '';
-
-  const status =
-    calculateAttendanceStatus(
-      checkInTime
-    );
+  // Ignore browser-supplied date/time. Date and time come from the same server instant.
+  const serverDateTime = getServerDateTime();
+  const attendanceDate = serverDateTime.date;
+  const checkInTime = serverDateTime.time;
+  const body = req.body || {};
+  const note = typeof body.note === 'string' ? body.note.trim() : '';
+  const status = calculateAttendanceStatus(checkInTime);
 
   try {
     if (isMongoConnected()) {
-      // ------------------------------------------------------
-      // ONE CHECK-IN PER EMPLOYEE PER SERVER DATE
-      // ------------------------------------------------------
-
-      const existing =
-        await Attendance.findOne({
-          employeeId: user.id,
-          date: attendanceDate,
-        });
-
+      const existing = await Attendance.findOne({ employeeId: user.id, date: attendanceDate });
       if (existing) {
         return res.status(409).json({
-          error:
-            existing.checkOut
-              ? 'You have already completed attendance for today.'
-              : 'You have already checked in for today.',
+          error: existing.checkOut
+            ? 'You have already completed attendance for today.'
+            : 'You have already checked in for today.',
         });
       }
 
-      const record =
-        await Attendance.create({
-          employeeId:
-            user.id,
+      const record = await Attendance.create({
+        employeeId: user.id,
+        employeeName: user.name,
+        employeeEmail: user.email,
+        department: user.department,
+        date: attendanceDate,
+        checkIn: checkInTime,
+        checkOut: null,
+        status,
+        note,
+        hoursWorked: 'Active',
+      });
 
-          employeeName:
-            user.name,
-
-          employeeEmail:
-            user.email,
-
-          department:
-            user.department,
-
-          date:
-            attendanceDate,
-
-          checkIn:
-            checkInTime,
-
-          checkOut:
-            null,
-
-          status,
-
-          note,
-
-          hoursWorked:
-            'Active',
-        });
-
-      return res.json(
-        mapAttendanceRecord(
-          record
-        )
-      );
+      return res.json(mapAttendanceRecord(record));
     }
   } catch (err: any) {
-    /**
-     * Unique employee/date indexes can also reject a race where
-     * two check-in requests arrive almost simultaneously.
-     */
-    if (
-      err?.code === 11000
-    ) {
-      return res.status(409).json({
-        error:
-          'You have already checked in for today.',
-      });
+    if (err?.code === 11000) {
+      return res.status(409).json({ error: 'You have already checked in for today.' });
     }
-
-    console.warn(
-      '[Attendance] Mongo checkIn error, using local fallback:',
-      err?.message || err
-    );
+    console.warn('[Attendance] Mongo checkIn error, using local fallback:', err?.message || err);
   }
 
-  // --------------------------------------------------------
-  // LOCAL FALLBACK
-  // --------------------------------------------------------
-
   try {
-    const record =
-      db.markCheckIn(
-        user.id,
-        attendanceDate,
-        checkInTime,
-        note
-      );
-
-    return res.json(
-      record
-    );
+    const record = db.markCheckIn(user.id, attendanceDate, checkInTime, note);
+    return res.json(record);
   } catch (err: any) {
-    return res.status(400).json({
-      error:
-        err?.message ||
-        'Check-in failed.',
-    });
+    return res.status(400).json({ error: err?.message || 'Check-in failed.' });
   }
 }
 
 // ============================================================
 // CHECK OUT
 // ============================================================
-//
-// Stores the employee's actual checkout time.
-//
-// Scheduled office end:
-// 5:00 PM
-//
-// The actual checkout time is NOT replaced with 5:00 PM.
-// ============================================================
 
-export async function checkOut(
-  req: AuthenticatedRequest,
-  res: Response
-) {
-  const employeeId =
-    req.user?.id;
-
+export async function checkOut(req: AuthenticatedRequest, res: Response) {
+  const employeeId = req.user?.id;
   if (!employeeId) {
-    return res.status(401).json({
-      error:
-        'Authenticated employee is missing.',
-    });
+    return res.status(401).json({ error: 'Authenticated employee is missing.' });
   }
 
-  /**
-   * SECURITY:
-   * Ignore any date/time values sent by the browser.
-   * The backend decides both the current attendance date and
-   * the exact checkout time from its own server clock.
-   */
-  const serverDateTime =
-    getServerDateTime();
-
-  const attendanceDate =
-    serverDateTime.date;
-
-  const checkOutTime =
-    serverDateTime.time;
-
-  const body =
-    req.body || {};
-
-  const note =
-    typeof body.note === 'string'
-      ? body.note.trim()
-      : '';
+  // Ignore browser-supplied date/time. Use the backend's India-time clock.
+  const serverDateTime = getServerDateTime();
+  const attendanceDate = serverDateTime.date;
+  const checkOutTime = serverDateTime.time;
+  const body = req.body || {};
+  const note = typeof body.note === 'string' ? body.note.trim() : '';
 
   try {
     if (isMongoConnected()) {
-      // ------------------------------------------------------
-      // FIND ONLY THIS EMPLOYEE + SERVER DATE
-      // ------------------------------------------------------
-
-      const record =
-        await Attendance.findOne({
-          employeeId,
-          date:
-            attendanceDate,
-        });
-
+      const record = await Attendance.findOne({ employeeId, date: attendanceDate });
       if (!record) {
-        return res.status(400).json({
-          error:
-            'No attendance record exists for today.',
-        });
+        return res.status(400).json({ error: 'No attendance record exists for today.' });
       }
-
       if (!record.checkIn) {
-        return res.status(400).json({
-          error:
-            'Check in record required before check out.',
-        });
+        return res.status(400).json({ error: 'Check in record required before check out.' });
       }
-
       if (record.checkOut) {
-        return res.status(400).json({
-          error:
-            'This attendance record has already been checked out.',
-        });
+        return res.status(400).json({ error: 'This attendance record has already been checked out.' });
       }
 
-      // ------------------------------------------------------
-      // SAVE SERVER-GENERATED CHECKOUT
-      // ------------------------------------------------------
-
-      record.checkOut =
-        checkOutTime;
-
-      // ------------------------------------------------------
-      // CALCULATE ACTUAL WORKED HOURS
-      // ------------------------------------------------------
-
-      record.hoursWorked =
-        calculateWorkDuration(
-          record.checkIn,
-          checkOutTime
-        );
-
-      if (note) {
-        record.note =
-          record.note
-            ? `${record.note} · ${note}`
-            : note;
-      }
-
+      record.checkOut = checkOutTime;
+      record.hoursWorked = calculateWorkDuration(record.checkIn, checkOutTime);
+      if (note) record.note = record.note ? `${record.note} · ${note}` : note;
       await record.save();
-
-      return res.json(
-        mapAttendanceRecord(
-          record
-        )
-      );
+      return res.json(mapAttendanceRecord(record));
     }
   } catch (err: any) {
-    console.warn(
-      '[Attendance] Mongo checkOut error, using local fallback:',
-      err?.message || err
-    );
+    console.warn('[Attendance] Mongo checkOut error, using local fallback:', err?.message || err);
   }
 
-  // --------------------------------------------------------
-  // LOCAL FALLBACK
-  // --------------------------------------------------------
-
   try {
-    const record =
-      db.markCheckOut(
-        employeeId,
-        attendanceDate,
-        checkOutTime,
-        note
-      );
-
-    return res.json(
-      record
-    );
+    const record = db.markCheckOut(employeeId, attendanceDate, checkOutTime, note);
+    return res.json(record);
   } catch (err: any) {
-    return res.status(400).json({
-      error:
-        err?.message ||
-        'Check-out failed.',
-    });
+    return res.status(400).json({ error: err?.message || 'Check-out failed.' });
   }
 }
 
 // ============================================================
 // ADMIN MANUAL ATTENDANCE
 // ============================================================
-//
-// Admin can create one attendance record for:
-// employee + date
-//
-// Duplicate employee/date records are rejected.
-// ============================================================
 
-export async function addManualAttendance(
-  req: AuthenticatedRequest,
-  res: Response
-) {
-  const {
-    employeeId,
-    date,
-    checkIn,
-    checkOut,
-    status,
-    note,
-    hoursWorked,
-  } =
-    req.body || {};
+export async function addManualAttendance(req: AuthenticatedRequest, res: Response) {
+  const { employeeId, date, checkIn, checkOut, status, note, hoursWorked } = req.body || {};
 
-  if (
-    !employeeId ||
-    !date ||
-    !status
-  ) {
-    return res.status(400).json({
-      error:
-        'Employee, date, and status are required.',
-    });
+  if (!employeeId || !date || !status) {
+    return res.status(400).json({ error: 'Employee, date, and status are required.' });
   }
 
   if (!isValidDateKey(date)) {
-    return res.status(400).json({
-      error:
-        'Invalid attendance date. Expected YYYY-MM-DD.',
-    });
+    return res.status(400).json({ error: 'Invalid attendance date. Expected YYYY-MM-DD.' });
   }
 
-  if (
-    ![
-      'Present',
-      'Late',
-      'Absent',
-      'On Leave',
-    ].includes(status)
-  ) {
-    return res.status(400).json({
-      error:
-        'Invalid attendance status.',
-    });
+  const allowedStatuses = ['Present', 'Late', 'Off Day', 'Absent', 'On Leave'];
+  if (!allowedStatuses.includes(status)) {
+    return res.status(400).json({ error: 'Invalid attendance status.' });
   }
 
   try {
     if (isMongoConnected()) {
-      // ------------------------------------------------------
-      // GET EMPLOYEE FROM MONGODB
-      // ------------------------------------------------------
+      const mongoUser = await User.findById(employeeId);
+      if (!mongoUser) return res.status(404).json({ error: 'Employee not found.' });
 
-      const mongoUser =
-        await User.findById(
-          employeeId
-        );
-
-      if (!mongoUser) {
-        return res.status(404).json({
-          error:
-            'Employee not found.',
-        });
-      }
-
-      // ------------------------------------------------------
-      // PROTECT AGAINST DUPLICATE DATE
-      // ------------------------------------------------------
-
-      const existing =
-        await Attendance.findOne({
-          employeeId,
-          date,
-        });
-
+      const existing = await Attendance.findOne({ employeeId, date });
       if (existing) {
         return res.status(409).json({
-          error:
-            'Attendance already exists for this employee on this date.',
+          error: 'Attendance already exists for this employee on this date.',
         });
       }
 
-      // ------------------------------------------------------
-      // HOURS
-      // ------------------------------------------------------
-
-      const calculatedHours =
-        checkIn &&
-        checkOut
-          ? calculateWorkDuration(
-              checkIn,
-              checkOut
-            )
-          : '0h 00m';
-
-      const created =
-        await Attendance.create({
-          employeeId,
-
-          employeeName:
-            mongoUser.name,
-
-          employeeEmail:
-            mongoUser.email,
-
-          department:
-            mongoUser.department,
-
-          date,
-
-          checkIn:
-            checkIn || null,
-
-          checkOut:
-            checkOut || null,
-
-          status,
-
-          note:
-            note || '',
-
-          hoursWorked:
-            hoursWorked ||
-            calculatedHours,
-        });
-
-      return res.status(201).json(
-        mapAttendanceRecord(
-          created
-        )
-      );
-    }
-  } catch (err: any) {
-    console.warn(
-      '[Attendance] Mongo manual attendance error:',
-      err?.message || err
-    );
-
-    return res.status(500).json({
-      error:
-        'Failed to save manual attendance record.',
-    });
-  }
-
-  // --------------------------------------------------------
-  // LOCAL FALLBACK
-  // --------------------------------------------------------
-
-  try {
-    const user =
-      db.getUserById(
-        employeeId
-      );
-
-    if (!user) {
-      return res.status(404).json({
-        error:
-          'Employee not found.',
-      });
-    }
-
-    const calculatedHours =
-      checkIn &&
-      checkOut
-        ? calculateWorkDuration(
-            checkIn,
-            checkOut
-          )
+      const calculatedHours = checkIn && checkOut
+        ? calculateWorkDuration(checkIn, checkOut)
         : '0h 00m';
 
-    const record =
-      db.saveManualAttendance({
+      const created = await Attendance.create({
         employeeId,
-
-        employeeName:
-          user.name,
-
-        employeeEmail:
-          user.email,
-
-        department:
-          user.department,
-
+        employeeName: mongoUser.name,
+        employeeEmail: mongoUser.email,
+        department: mongoUser.department,
         date,
-
-        checkIn:
-          checkIn || null,
-
-        checkOut:
-          checkOut || null,
-
+        checkIn: checkIn || null,
+        checkOut: checkOut || null,
         status,
-
-        note:
-          note || '',
-
-        hoursWorked:
-          hoursWorked ||
-          calculatedHours,
+        note: note || '',
+        hoursWorked: hoursWorked || calculatedHours,
       });
 
-    return res.status(201).json(
-      record
-    );
+      return res.status(201).json(mapAttendanceRecord(created));
+    }
   } catch (err: any) {
-    return res.status(400).json({
-      error:
-        err?.message ||
-        'Failed to save attendance.',
+    console.warn('[Attendance] Mongo manual attendance error:', err?.message || err);
+    return res.status(500).json({ error: 'Failed to save manual attendance record.' });
+  }
+
+  try {
+    const user = db.getUserById(employeeId);
+    if (!user) return res.status(404).json({ error: 'Employee not found.' });
+
+    const calculatedHours = checkIn && checkOut
+      ? calculateWorkDuration(checkIn, checkOut)
+      : '0h 00m';
+
+    const record = db.saveManualAttendance({
+      employeeId,
+      employeeName: user.name,
+      employeeEmail: user.email,
+      department: user.department,
+      date,
+      checkIn: checkIn || null,
+      checkOut: checkOut || null,
+      status,
+      note: note || '',
+      hoursWorked: hoursWorked || calculatedHours,
     });
+
+    return res.status(201).json(record);
+  } catch (err: any) {
+    return res.status(400).json({ error: err?.message || 'Failed to save attendance.' });
   }
 }

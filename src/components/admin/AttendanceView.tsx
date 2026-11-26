@@ -324,6 +324,10 @@ export const AttendanceView: React.FC = () => {
     (a) => a.status === 'Absent'
   ).length;
 
+  const offDayCount = attendance.filter(
+    (a) => a.status === 'Off Day'
+  ).length;
+
   // ==================================================
   // RENDER
   // ==================================================
@@ -499,6 +503,10 @@ export const AttendanceView: React.FC = () => {
                 Late
               </option>
 
+              <option value="Off Day">
+                Off Day
+              </option>
+
               <option value="Absent">
                 Absent
               </option>
@@ -628,6 +636,13 @@ export const AttendanceView: React.FC = () => {
               </strong>
             </span>
 
+            <span>
+              Off Day:{' '}
+              <strong className="text-red-600">
+                {offDayCount}
+              </strong>
+            </span>
+
           </div>
         </div>
       </div>
@@ -751,6 +766,12 @@ export const AttendanceView: React.FC = () => {
                       {rec.status === 'Late' && (
                         <span className="font-semibold text-amber-600">
                           Late
+                        </span>
+                      )}
+
+                      {rec.status === 'Off Day' && (
+                        <span className="font-semibold text-red-600">
+                          Off Day
                         </span>
                       )}
 
@@ -956,6 +977,10 @@ export const AttendanceView: React.FC = () => {
 
                   <option value="Late">
                     Late
+                  </option>
+
+                  <option value="Off Day">
+                    Off Day
                   </option>
 
                   <option value="Absent">

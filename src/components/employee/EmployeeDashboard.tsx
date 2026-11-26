@@ -356,6 +356,14 @@ export const EmployeeDashboard: React.FC<EmployeeDashboardProps> = ({
       );
     }
 
+    if (todayRecord.status === 'Off Day') {
+      return (
+        <span className="text-red-600">
+          OFF DAY
+        </span>
+      );
+    }
+
     if (todayRecord.status === 'Absent') {
       return (
         <span className="text-red-600">
@@ -470,7 +478,11 @@ export const EmployeeDashboard: React.FC<EmployeeDashboardProps> = ({
         <div className="text-[11px] text-slate-500 mb-6">
           Office Hours: <span className="font-semibold text-slate-700">10:00 AM – 5:00 PM</span>
           <span className="mx-1">·</span>
-          Late after <span className="font-semibold text-amber-600">10:30 AM</span>
+          <span className="font-semibold text-emerald-600">Present through 10:00 AM</span>
+          <span className="mx-1">·</span>
+          <span className="font-semibold text-amber-600">Late 10:01–10:29 AM</span>
+          <span className="mx-1">·</span>
+          <span className="font-semibold text-red-600">Off Day from 10:30 AM</span>
           <span className="mx-1">·</span>
           Server time controls attendance
         </div>
@@ -877,7 +889,7 @@ export const EmployeeDashboard: React.FC<EmployeeDashboardProps> = ({
                             ? 'text-emerald-600'
                             : rec.status === 'Late'
                               ? 'text-amber-600'
-                              : rec.status === 'Absent'
+                              : rec.status === 'Absent' || rec.status === 'Off Day'
                                 ? 'text-red-600'
                                 : 'text-blue-600'
                         }`}

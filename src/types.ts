@@ -60,6 +60,7 @@ export interface Task {
 export type AttendanceStatus =
   | 'Present'
   | 'Late'
+  | 'Off Day'
   | 'Absent'
   | 'On Leave';
 

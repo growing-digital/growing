@@ -42,13 +42,14 @@ export interface IAttendance extends Document {
    * Check-out time.
    *
    * Example:
-   * 06:05 PM
+   * 05:00 PM
    */
   checkOut: string | null;
 
   status:
     | 'Present'
     | 'Late'
+    | 'Off Day'
     | 'Absent'
     | 'On Leave';
 
@@ -154,6 +155,7 @@ const AttendanceSchema =
         enum: [
           'Present',
           'Late',
+          'Off Day',
           'Absent',
           'On Leave',
         ],
@@ -200,15 +202,6 @@ const AttendanceSchema =
  *
  * One employee can have ONLY ONE attendance record
  * for a particular calendar date.
- *
- * Example:
- *
- * Employee A + 2026-10-01  -> allowed
- * Employee A + 2026-10-01  -> NOT allowed
- * Employee A + 2026-10-02  -> allowed
- * Employee B + 2026-10-01  -> allowed
- *
- * This is what gives you day-by-day attendance.
  */
 AttendanceSchema.index(
   {
@@ -224,11 +217,6 @@ AttendanceSchema.index(
  * ============================================================
  * DATE + STATUS INDEX
  * ============================================================
- *
- * Helps admin attendance searches such as:
- *
- * October 1 + Present
- * October 1 + Late
  */
 AttendanceSchema.index(
   {
